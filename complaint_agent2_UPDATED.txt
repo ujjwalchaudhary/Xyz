@@ -333,6 +333,11 @@ NOISE_SENDERS = {
     "noreply@outlook.com",
 }
 
+# Always skip — do not process (user 2026-12-15)
+ALWAYS_SKIP_SENDERS = {
+    "ayush.kumar@ang-india.in",
+}
+
 SHEET_COLS = {
     "SSFB":     (2, 4, 10, 5, 6, 7, 8, 9),
     "IDBI":     (2, 4, 10, 5, 6, 7, 8, 9),
@@ -4831,6 +4836,24 @@ def execute_log_complaints(mail_item, items, bank, master_cache, subj, body, cc_
                 write_log(SKIP_LOG, f"MULTI ADDRESS MISMATCH ({_am}): sol={sol_key} bank={comp_bank} | {subj[:80]}")
                 skipped_n += 1
                 continue
+        # Strong city conflict: email names a city MasterData does not (e.g. HYDERABAD vs UTTAM NAGAR)
+        _email_blob = f"{subj or ''}\n{body_clean or ''}".upper()
+        _md_city = (master_data.get("city") or "").strip().upper()
+        _md_state = (master_data.get("state") or "").strip().upper()
+        _md_addr = (master_data.get("address") or "").strip().upper()
+        _city_conflict = False
+        for _city_token in ("HYDERABAD", "HASTHINAPURAM", "HASTINAPURAM", "BANGALORE", "BENGALURU",
+                            "MUMBAI", "CHENNAI", "KOLKATA", "PUNE", "JAIPUR", "LUCKNOW"):
+            if _city_token in _email_blob:
+                if _city_token not in _md_city and _city_token not in _md_addr and _city_token not in _md_state:
+                    if _md_city and _md_city not in _email_blob:
+                        print(f"  SKIP item: city conflict email has {_city_token} but MasterData is {_md_city} sol={sol_key}")
+                        write_log(SKIP_LOG, f"CITY CONFLICT: email={_city_token} md={_md_city} sol={sol_key} bank={comp_bank} | {subj[:80]}")
+                        _city_conflict = True
+                        break
+        if _city_conflict:
+            skipped_n += 1
+            continue
 
         existing = tool_check_open(sol_key, comp_bank, master_cache)
         if isinstance(existing, dict) and existing.get("status") == "open":
@@ -5217,12 +5240,48 @@ def process_email(mail_item, master_cache):
         "PROBLEM RESOLVED",
         "VISITED AND RESOLVED", "REPLACED AND WORKING",
         "REPAIRED AND WORKING",
+        # Structured closing form (field staff Dec-2026 formats)
+        "CLOSURE DATE",
+        "CLOSER REMARK",
+        "CLOSURE REMARK",
+        "SERVICE ENGINEER'S NAME",
+        "SERVICE ENGINEERS NAME",
+        "BRANCH MANAGER'S NAME",
+        "BRANCH MANAGERS NAME",
+        "SIGNED SERVICE REPORT",
+        "UPDATES AND CLOSE",
+        "UPDATE AND CLOSE THE CALL",
+        "PLEASE FIND BELOW UPDATES",
+        "FIND BELOW UPDATES AND CLOSE",
+        "THE ISSUE HAS BEEN RESOLVED",
+        "ISSUE HAS BEEN RESOLVED AFTER",
     ]
     # Strip quoted chain before checking â€” keywords in old replies cause false positives
     body_latest = strip_quoted_chain(body) if body else ""
     body_upper_early = body_latest.upper()
     matched_early_kw = find_closure_keyword(CLOSURE_KEYWORDS_EARLY, body_upper_early)
     is_closure_email = bool(matched_early_kw)
+    # Structured closing table/list (even if prose keywords missed)
+    if not is_closure_email and body_upper_early:
+        _form_hits = 0
+        for _mk in (
+            "CLOSURE DATE",
+            "SERVICE ENGINEER",
+            "BRANCH MANAGER",
+            "CLOSER REMARK",
+            "CLOSURE REMARK",
+            "SIGNED SERVICE REPORT",
+        ):
+            if _mk in body_upper_early:
+                _form_hits += 1
+        _close_ask = any(k in body_upper_early for k in (
+            "CLOSE THE CALL", "KINDLY CLOSE", "PLEASE CLOSE",
+            "UPDATE AND CLOSE", "UPDATES AND CLOSE",
+        ))
+        if _form_hits >= 2 or (_form_hits >= 1 and _close_ask):
+            is_closure_email = True
+            matched_early_kw = matched_early_kw or "STRUCTURED_CLOSING_FORM"
+            print(f"  CLOSURE: structured form detected (hits={_form_hits}, close_ask={_close_ask})")
 
     if is_closure_email:
         # Try to find complaint number in subject or body
@@ -5299,6 +5358,17 @@ def process_email(mail_item, master_cache):
         write_log(SKIP_LOG, f"NOISE SENDER: {sender} | {subj[:80]}")
         return "skip"
 
+    # FILTER 1a: Always-skip people (Ayush etc.) — never log from these addresses
+    _sender_lc = (sender or "").strip().lower()
+    if _sender_lc in {x.lower() for x in ALWAYS_SKIP_SENDERS}:
+        print(f"  SKIP: always-skip sender ({sender})")
+        write_log(SKIP_LOG, f"ALWAYS SKIP SENDER: {sender} | {subj[:80]}")
+        try:
+            _mark_mail_read(mail_item, subj)
+        except Exception:
+            pass
+        return "skip"
+
     # FILTER 1b: Delivery notifications and auto-replies (subject-based)
     subj_upper_noise = subj.upper()
     if subj_upper_noise.startswith(("DELIVERY STATUS NOTIFICATION", "UNDELIVERABLE", "AUTOMATIC REPLY", "OUT OF OFFICE")):
@@ -5369,11 +5439,50 @@ def process_email(mail_item, master_cache):
                 break
         bank_from_subject = False  # retained for compatibility; unused on Siddam
 
-    # NOTE: When bank is empty (internal sender), pass blank to LLM.
-    # LLM reads full thread and classifies. SYSTEM_PROMPT has rules:
-    # - Skip if no supported bank identified
-    # - Skip for non-bank senders (Grofers, IndiaFirst, etc.)
-    # - Never guess/default to a supported bank
+    # NOTE: When bank is empty (internal sender), do NOT invent from mixed CC.
+    # User 2026-12-15: internal + no bank in body, only bank addresses in CC →
+    # if CC has 0 or 2+ different banks (or unsupported bank too) → skip (no wrong-bank log).
+    try:
+        _cc_blob = str(getattr(mail_item, "CC", "") or "").lower()
+        _to_blob = str(getattr(mail_item, "To", "") or "").lower()
+        _rcpt = _cc_blob + " " + _to_blob
+    except Exception:
+        _rcpt = ""
+    _cc_banks = []
+    for _dom, _bn in BANK_DOMAINS.items():
+        if _dom in _rcpt and _bn not in _cc_banks:
+            _cc_banks.append(_bn)
+    _cc_unsupported = []
+    for _dom, _bn in UNSUPPORTED_BANK_DOMAINS.items():
+        if _dom in _rcpt and _bn not in _cc_unsupported:
+            _cc_unsupported.append(_bn)
+
+    _is_internal_bank = any(d in (sender or "").lower() for d in ("ang-india.in", "angindia.in", "gmail.com"))
+    _bank_named_in_text = bool(bank)  # already set from sender domain or subject/body patterns
+
+    if _is_internal_bank and not _bank_named_in_text:
+        if len(_cc_banks) == 1 and not _cc_unsupported:
+            bank = _cc_banks[0]
+            print(f"  BANK from unambiguous CC domain: {bank}")
+        elif len(_cc_banks) > 1 or _cc_unsupported:
+            print(
+                f"  SKIP: internal sender, no bank in subject/body, ambiguous CC "
+                f"(siddam={_cc_banks} other={_cc_unsupported})"
+            )
+            write_log(
+                SKIP_LOG,
+                f"AMBIGUOUS BANK CC: siddam={_cc_banks} unsupported={_cc_unsupported} | {sender} | {subj[:80]}",
+            )
+            # Leave unread for manual handling
+            try:
+                mail_item.UnRead = True
+            except Exception:
+                pass
+            return "skip"
+        else:
+            # no bank domain in CC either — leave for LLM only if SOL/body is clear; else skip
+            print("  BANK: internal sender, no bank text and no bank CC — LLM must not guess")
+            write_log(AUDIT_LOG, f"BANK EMPTY INTERNAL NO CC: {sender} | {subj[:80]}")
 
     # =========================================================================
     # BANK-SPECIFIC FAULT EXCLUSIONS (user rules 2026-10-17, expanded)
